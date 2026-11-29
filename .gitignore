@@ -1,0 +1,12 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Model files (large; download or export them locally)
+models/
+*.onnx
+*.gguf
+
+# Raw load-test output (keep summaries and plots under results/)
+results/raw/

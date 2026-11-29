@@ -1,0 +1,35 @@
+[project]
+name = "serving-labs"
+version = "0.1.0"
+description = "Model serving lab: baseline serving, dynamic batching, and LLM serving benchmarks on CPU"
+authors = [
+    { name = "nisarg-gandhi", email = "nisargg.1122@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.165.0",
+    "onnxruntime>=1.32.0",
+    "torch>=2.15.0",
+    "transformers>=5.24.1",
+    "uvicorn[standard]>=0.55.0",
+]
+
+[project.scripts]
+serving-labs = "serving_labs:main"
+
+[build-system]
+requires = ["uv_build>=0.12.24,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[dependency-groups]
+dev = [
+    "locust>=2.47.0",
+]
