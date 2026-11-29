@@ -32,4 +32,5 @@ explicit = true
 [dependency-groups]
 dev = [
     "locust>=2.47.0",
+    "onnx>=1.23.2",
 ]

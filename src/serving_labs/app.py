@@ -1,29 +1,118 @@
+import numpy as np
+import os
+import onnxruntime as ort
+import time
 import torch 
+import asyncio
 torch.set_num_threads(1)
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
+from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
-from transformers import pipeline
+from transformers import AutoConfig, AutoTokenizer, AutoModelForSequenceClassification, pipeline
 
-classifier = pipeline(
-    "text-classification", 
-    model="distilbert/distilbert-base-uncased-finetuned-sst-2-english",
-    device="cpu",
-)
+MODEL_ID = "distilbert/distilbert-base-uncased-finetuned-sst-2-english"
+BACKEND = os.environ.get("BACKEND", "torch")
+BATCHING = os.environ.get("BATCHING", "off") == "on"
+MAX_BATCH = int(os.environ.get("MAX_BATCH", "16"))
+MAX_WAIT_MS = float(os.environ.get("MAX_WAIT_MS", "5"))
+ORT_THREADS = int(os.environ.get("ORT_THREADS", "1"))
 
-app = FastAPI(title="serving-labs")
+if BATCHING and BACKEND != "onnx":
+    raise RuntimeError("BATCHING=on is only implemented for BACKEND=onnx")
+tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+id2label = AutoConfig.from_pretrained(MODEL_ID).id2label
 
-@app.get("/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+if BACKEND=="onnx":
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = ORT_THREADS
+    session = ort.InferenceSession("models/distilbert-sst2.onnx", options, providers=["CPUExecutionProvider"])
+elif BACKEND=="torch":
+    model = AutoModelForSequenceClassification.from_pretrained(MODEL_ID).eval()
+else:
+    classifier = pipeline("text-classification", model=MODEL_ID, device="cpu")
 
-class PredictRequest(BaseModel):
-    text: str
+def predict_torch(text: str) -> dict:
+    enc = tokenizer(text, return_tensors="pt")
+    with torch.inference_mode():
+        logits = model(**enc).logits[0]
+    probs = torch.softmax(logits, dim=-1)
+    best = int(probs.argmax())
+    return {"label": id2label[best], "score": float(probs[best])}
 
-@app.post("/predict")
-def predict(req: PredictRequest) -> dict:
-    result = classifier(req.text)
-    first = result[0]
+def predict_onnx_batch(texts: list[str]) -> list[dict]:
+    enc = tokenizer(texts, return_tensors="np", padding=True)
+    logits = np.asarray(session.run(
+        ["logits"], 
+        {"input_ids":enc["input_ids"], "attention_mask":enc["attention_mask"]}
+    )[0])
+    probs = np.exp(logits-logits.max(axis=1, keepdims=True))
+    probs = probs/probs.sum(axis=1, keepdims=True)
+    best = probs.argmax(axis=1)
+    return [
+        {"label": id2label[int(b)], "score": float(row[b])}
+        for b, row in zip(best, probs)
+    ]
+    
+def predict_onnx(text:str) -> dict:
+    return predict_onnx_batch([text])[0]
+
+def predict_one(text: str) -> dict:
+    if BACKEND=="onnx":
+        return predict_onnx(text)
+    if BACKEND=="torch":
+        return predict_torch(text)
+    first = classifier(text)[0]
     return { 
         "label": first["label"],
         "score": first["score"],
     }
+
+queue: asyncio.Queue = asyncio.Queue()
+
+async def batch_worker() -> None:
+    while True:
+        text, future = await queue.get()
+        texts, futures = [text], [future]
+        deadline = time.monotonic() + MAX_WAIT_MS / 1000
+
+        while len(texts) < MAX_BATCH and time.monotonic() < deadline:
+            try:
+                text, future = queue.get_nowait()
+            except asyncio.QueueEmpty:
+                await asyncio.sleep(0.0005)
+                continue
+            texts.append(text)
+            futures.append(future)
+        try:
+            results = await asyncio.to_thread(predict_onnx_batch, texts)
+        except Exception as exc:
+            for f in futures:
+                f.set_exception(exc)
+            continue
+        for f, result in zip(futures, results):
+            f.set_result(result)
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    worker = asyncio.create_task(batch_worker()) if BATCHING else None
+    yield 
+    if worker is not None:
+        worker.cancel()
+        
+app = FastAPI(title="serving-labs", lifespan=lifespan)
+            
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+    
+class PredictRequest(BaseModel):
+    text: str
+
+@app.post("/predict")
+async def predict(req: PredictRequest) -> dict:
+    if BATCHING:
+        future = asyncio.get_running_loop().create_future()
+        await queue.put((req.text, future))
+        return await future
+    return await run_in_threadpool(predict_one, req.text)
