@@ -11,7 +11,6 @@ models/
 # Raw load-test output (keep summaries and plots under results/)
 results/raw/
 
-# Local benchmark helpers
-scripts/bench.sh
-scripts/summarize.py
+# Local benchmark helpersscripts/bench.sh
+
 CONTEXT.md
