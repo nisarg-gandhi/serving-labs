@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from transformers import AutoConfig, AutoTokenizer, AutoModelForSequenceClassification, pipeline
 
 MODEL_ID = "distilbert/distilbert-base-uncased-finetuned-sst-2-english"
+MODEL_PATH = os.environ.get("MODEL_PATH", "models/distilbert-sst2.onnx")
 BACKEND = os.environ.get("BACKEND", "torch")
 BATCHING = os.environ.get("BATCHING", "off") == "on"
 MAX_BATCH = int(os.environ.get("MAX_BATCH", "16"))
@@ -31,7 +32,7 @@ id2label = AutoConfig.from_pretrained(MODEL_ID).id2label
 if BACKEND=="onnx":
     options = ort.SessionOptions()
     options.intra_op_num_threads = ORT_THREADS
-    session = ort.InferenceSession("models/distilbert-sst2.onnx", options, providers=["CPUExecutionProvider"])
+    session = ort.InferenceSession(MODEL_PATH, options, providers=["CPUExecutionProvider"])
 elif BACKEND=="torch":
     model = AutoModelForSequenceClassification.from_pretrained(MODEL_ID).eval()
 else:

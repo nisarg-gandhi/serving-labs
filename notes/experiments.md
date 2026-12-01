@@ -185,3 +185,65 @@ No requests failed in any phase.
 **Open questions:**
 - The 64-user collapse of experiment 2 (87 req/s) did not reproduce as a steady state; it now shows up only as occasional single slow repeats, in every config. The endpoint type is ruled out. Remaining suspects: Locust competing for CPU on the same machine, and core scheduling on the hybrid CPU.
 - Actual batch sizes were not measured; batch-size and queue-depth metrics would confirm the explanations above.
+
+---
+
+## 5. INT8 dynamic quantization
+
+**Run date:** 2026-12-01
+
+**Result:** INT8 quantization cut the model from 268 to 67 MB and single-request latency from 18 to 7 ms, for a 1.0-point accuracy loss (91.06% to 90.02% on SST-2 validation). Under load it served 4x the throughput of FP32 at 64 users (613 vs 153 req/s) with p99 latency 79 ms instead of 610 ms. Dynamic batching, which helped FP32 in experiment 4, makes INT8 slower.
+
+**Setup:** `scripts/quantize_onnx.py` applies ONNX Runtime `quantize_dynamic` (INT8 weights; activations quantized at run time) to the FP32 ONNX model. The server picks the model file with `MODEL_PATH`. `scripts/eval_accuracy.py` runs both models over the 872 SST-2 validation sentences (`nyu-mll/glue`). Benchmark: ONNX backend, no batching (1 thread per request) and batching (8 threads, batch 32, wait 5 ms), 3 repeats of 60 s, configs alternated, medians reported. AC power, `performance` profile; `bench.sh` now checks AC power before every run.
+
+**Size and accuracy**
+
+| Model | File size | SST-2 accuracy |
+|---|---|---|
+| FP32 | 268.0 MB | 91.06% |
+| INT8 | 67.4 MB | 90.02% |
+
+The two models disagree on 17 of 872 sentences (98.05% agreement): about 13 flipped from right to wrong and 4 from wrong to right, so accuracy fell by a net 9 sentences. The file is slightly above a quarter of FP32 because each quantized matrix stores a scale and zero point, and small parts (biases, layer norms) stay FP32.
+
+**Throughput and latency**
+
+| Users | Config | req/s | p50 (ms) | p99 (ms) | req/s per repeat |
+|---|---|---|---|---|---|
+| 1 | FP32, no batching | 14.6 | 18 | 20 | 14.4, 14.6, 14.6 |
+| 1 | INT8, no batching | 17.0 | 7 | 8 | 17.0, 17.3, 16.9 |
+| 1 | FP32, batching | 15.3 | 14 | 15 | 15.4, 15.3, 15.3 |
+| 1 | INT8, batching | 16.7 | 10 | 11 | 16.7, 16.7, 16.0 |
+| 32 | FP32, no batching | 214.2 | 92 | 160 | 212, 220, 214 |
+| 32 | INT8, no batching | 484.2 | 12 | 26 | 462, 486, 484 |
+| 32 | FP32, batching | 214.3 | 96 | 140 | 214, 168, 238 |
+| 32 | INT8, batching | 370.3 | 33 | 59 | 370, 347, 379 |
+| 64 | FP32, no batching | 152.8 | 330 | 610 | 140, 205, 153 |
+| 64 | INT8, no batching | 612.5 | 43 | 79 | 591, 683, 613 |
+| 64 | FP32, batching | 221.5 | 230 | 320 | 126, 222, 234 |
+| 64 | INT8, batching | 493.0 | 72 | 160 | 501, 485, 493 |
+
+No requests failed.
+
+**What it shows:**
+- **INT8 is 2.5x faster per request** (p50 7 vs 18 ms at 1 user) for a 1-point accuracy cost.
+- **Batching hurts INT8.** Batching pays off when each request is expensive. Its fixed costs stay the same: up to 5 ms of waiting, padding every sentence to the longest in the batch, one batch at a time on 8 threads (instead of up to 16 single-thread requests in parallel), and queue hand-offs. With INT8 those costs outweigh the savings.
+- **At 32 users the INT8 server is not saturated.** Each simulated user waits 50 ms on average between requests, so 32 users can send at most about 32 / (0.012 + 0.05) ≈ 516 req/s at INT8's latency; we measured 484. The INT8 throughput at 32 users measures the load generator's pace, not the server's capacity. At 64 users the same ceiling is about 690 req/s (measured 613).
+
+**Ceiling check (INT8, no batching, 3 repeats):**
+
+| Users | req/s | p50 (ms) | p99 (ms) | req/s per repeat |
+|---|---|---|---|---|
+| 128 | 352.3 | 230 | 1,000 | 444, 352, 199 |
+| 256 | 452.8 | 360 | 580 | 298, 561, 453 |
+
+Throughput fell and became erratic past 64 users. A CPU sample at 128 users showed the server using about 13 of the 16 hardware threads and the machine only about 10% idle. The laptop is saturated: the server and Locust compete for the same CPU, so neither the server's true limit nor Locust's can be isolated on this machine. About 600 req/s at 64 users is the best measured INT8 result here.
+
+**Predictions made before the runs (by me):** size 20-30 MB (actual 67), accuracy 80-85% (actual 90.0), 1-user p50 about 8 ms (actual 7), 250 req/s at 64 users (actual 613), larger INT8 gain with batching (actual: batching slower), throughput rising past 64 users (actual: falling). Only the latency prediction was close.
+
+**Process notes:**
+- The first attempt stopped when the charger was unplugged; its partial results were deleted and the whole run repeated on AC.
+- The CPU sampler in the ceiling run recorded nothing (it matched process names, but the server and Locust run as `python`); the CPU figures above come from a separate 40 s run at 128 users.
+
+**Open questions:**
+- The real INT8 capacity needs the load generator on a separate machine (or Locust in distributed mode on dedicated cores).
+- Would batching with fewer threads or a shorter wait help INT8, or is per-request inference simply better once requests are this cheap?
