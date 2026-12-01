@@ -1,0 +1,12 @@
+services:
+  api:
+    build: .
+    image: serving-labs
+    ports:
+      - "8000:8000"
+    environment:
+      BACKEND: onnx
+      MODEL_PATH: models/distilbert-sst2-int8.onnx
+    volumes:
+      - ./models:/app/models:ro
+      - ${HOME}/.cache/huggingface:/root/.cache/huggingface:ro

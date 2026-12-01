@@ -247,3 +247,34 @@ Throughput fell and became erratic past 64 users. A CPU sample at 128 users show
 **Open questions:**
 - The real INT8 capacity needs the load generator on a separate machine (or Locust in distributed mode on dedicated cores).
 - Would batching with fewer threads or a shorter wait help INT8, or is per-request inference simply better once requests are this cheap?
+
+---
+
+## 6. Docker vs bare metal
+
+**Run date:** 2026-12-01
+
+**Result:** running the server in Docker adds no measurable cost at 1 or 64 users: the same 7 ms median latency for a single request, and 612 vs 624 req/s at 64 users. At 32 users the Docker median was lower (355 vs 466 req/s), but its three repeats ranged from 214 to 446 req/s, so that gap is noise rather than a clear overhead.
+
+**Setup:** INT8 model, no batching, ONNX backend. The image (`Dockerfile`, two-stage uv build, `python:3.11-slim`) holds only the Python environment; `models/` and the Hugging Face cache are mounted read-only and `HF_HUB_OFFLINE=1` is set. `bench.sh` gained a `RUNNER=docker` option that starts the same config in the image, publishing port 8000 with `-p`. Bare metal and Docker alternated within each repeat; 3 repeats of 60 s, medians reported. AC power, `performance` profile.
+
+| Users | Runner | req/s | p50 (ms) | p99 (ms) | req/s per repeat |
+|---|---|---|---|---|---|
+| 1 | bare metal | 17.1 | 7 | 8 | 17.1, 17.7, 17.1 |
+| 1 | Docker | 17.3 | 7 | 8 | 17.4, 16.7, 17.3 |
+| 32 | bare metal | 465.8 | 14 | 42 | 466, 475, 405 |
+| 32 | Docker | 355.3 | 33 | 91 | 446, 355, 214 |
+| 64 | bare metal | 623.7 | 41 | 98 | 624, 604, 631 |
+| 64 | Docker | 612.3 | 42 | 82 | 620, 612, 534 |
+
+No requests failed.
+
+**Why so little overhead:** a container is not a virtual machine. The server runs on the same kernel and the same CPU, only isolated; the model's arithmetic is unchanged. The only extra work is forwarding each request from the published port into the container.
+
+**Image size:** 1.94 GB on disk (422 MB compressed). The Python environment is 1,314 MB, of which PyTorch is 814 MB and its dependency sympy 80 MB. The ONNX backend never runs PyTorch; it is installed only because `app.py` imports it for the `torch` and `pipeline` backends. An ONNX-only image would be roughly half the size.
+
+**Predictions made before the runs (by me):** Docker slower at 1 user (it was the same) and lower throughput at 64 users (within 2%, inside the noise).
+
+**Open questions:**
+- Is the 32-user Docker variance real (for example the port-forwarding process competing for CPU) or chance? Five or more repeats at 32 users would tell.
+- An ONNX-only dependency set and lazy `torch` import would shrink the image; not done yet.

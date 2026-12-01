@@ -1,0 +1,9 @@
+.venv
+.git
+models
+results
+notes
+loadtest
+scripts
+**/__pycache__
+CONTEXT.md
