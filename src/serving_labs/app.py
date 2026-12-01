@@ -6,7 +6,8 @@ import torch
 import asyncio
 torch.set_num_threads(1)
 from contextlib import asynccontextmanager
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
+from prometheus_client import CONTENT_TYPE_LATEST, Counter, Gauge, Histogram, generate_latest
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 from transformers import AutoConfig, AutoTokenizer, AutoModelForSequenceClassification, pipeline
@@ -76,6 +77,15 @@ def predict_one(text: str) -> dict:
 
 queue: asyncio.Queue = asyncio.Queue()
 
+REQUESTS = Counter("predict_requests_total", "Prediction requests")
+LATENCY = Histogram(
+    "predict_latency_seconds", "Time per prediction request",
+    buckets=(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5)
+)
+BATCH_SIZE = Histogram("batch_size", "Requests per batch", buckets=(1, 2, 4, 8, 16, 32, 64))
+QUEUE_LEN = Gauge("queue_length", "Requests waiting in the batch queue")
+QUEUE_LEN.set_function(queue.qsize)
+
 async def batch_worker() -> None:
     while True:
         text, future = await queue.get()
@@ -90,6 +100,7 @@ async def batch_worker() -> None:
                 continue
             texts.append(text)
             futures.append(future)
+        BATCH_SIZE.observe(len(texts))
         try:
             results = await asyncio.to_thread(predict_onnx_batch, texts)
         except Exception as exc:
@@ -111,18 +122,26 @@ app = FastAPI(title="serving-labs", lifespan=lifespan)
 @app.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+@app.get("/metrics")
+def metrics() -> Response:
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
     
 class PredictRequest(BaseModel):
     text: str
 
 async def predict_async(req: PredictRequest) -> dict:
-    if BATCHING:
-        future = asyncio.get_running_loop().create_future()
-        await queue.put((req.text, future))
-        return await future
-    return await run_in_threadpool(predict_one, req.text)
+    REQUESTS.inc()
+    with LATENCY.time():
+        if BATCHING:
+            future = asyncio.get_running_loop().create_future()
+            await queue.put((req.text, future))
+            return await future
+        return await run_in_threadpool(predict_one, req.text)
 
 def predict_sync(req: PredictRequest) -> dict:
-    return predict_one(req.text)
+    REQUESTS.inc()
+    with LATENCY.time():
+        return predict_one(req.text)
 
 app.post("/predict")(predict_async if ENDPOINT == "async" else predict_sync)

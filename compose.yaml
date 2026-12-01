@@ -10,3 +10,11 @@ services:
     volumes:
       - ./models:/app/models:ro
       - ${HOME}/.cache/huggingface:/root/.cache/huggingface:ro
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    depends_on:
+      - api
