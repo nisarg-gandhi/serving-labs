@@ -14,3 +14,4 @@ results/raw/
 # Local benchmark helpers
 scripts/bench.sh
 scripts/summarize.py
+CONTEXT.md

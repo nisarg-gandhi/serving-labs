@@ -79,33 +79,30 @@ No requests failed.
 
 **Run date:** 2026-11-29
 
-> **Invalid, rerun needed.** During this run `predict` reloaded the tokenizer and model config on every request (two `from_pretrained` calls inside the endpoint). That per-request cost hit all three backends, which explains the 2x lower absolute numbers and the shrunken ONNX lead below. A quick check without those lines gave ONNX 198 req/s at 32 users, back in line with experiment 2.
+**Result:** the Hugging Face `pipeline` adds no measurable overhead; calling PyTorch directly performs the same. ONNX Runtime's advantage comes from the engine itself: 1.9x the throughput of direct PyTorch at 32 users (171 vs 91 req/s) and 21% lower latency for a single request.
 
-**Result:** the Hugging Face `pipeline` adds no measurable overhead; calling PyTorch directly performs the same. ONNX Runtime's advantage comes from the engine itself: 1.4x the throughput of direct PyTorch at 32 users and 21% lower latency for a single request.
-
-**Setup:** three backends selected with `BACKEND`: `pipeline` (Hugging Face pipeline), `torch` (tokenizer + model called directly, `torch.inference_mode()`, manual softmax), `onnx` (same direct path with ONNX Runtime). All three return identical labels and scores. `scripts/bench.sh` with `HF_HUB_OFFLINE=1`, backends alternated, 3 repeats of 60 s, medians reported. AC power, `performance` profile.
+**Setup:** three backends selected with `BACKEND`: `pipeline` (Hugging Face pipeline), `torch` (tokenizer + model called directly, `torch.inference_mode()`, manual softmax), `onnx` (same direct path with ONNX Runtime, 1 thread). All three return identical labels and scores. Endpoint is `async def` and runs inference with `run_in_threadpool`; batching off. `scripts/bench.sh` with `HF_HUB_OFFLINE=1`, backends alternated, 3 repeats of 60 s, medians reported. AC power, `performance` profile.
 
 | Users | Backend | req/s | p50 (ms) | p99 (ms) | req/s per repeat |
 |---|---|---|---|---|---|
-| 1 | pipeline | 12.0 | 33 | 37 | 11.6, 12.0, 12.0 |
-| 1 | torch | 12.1 | 33 | 35 | 12.3, 12.1, 11.7 |
-| 1 | onnx | 13.0 | 26 | 29 | 12.9, 13.1, 13.0 |
-| 32 | pipeline | 48.9 | 600 | 720 | 49.1, 46.3, 48.9 |
-| 32 | torch | 50.0 | 580 | 710 | 50.1, 50.0, 49.0 |
-| 32 | onnx | 70.8 | 400 | 530 | 64.8, 70.8, 71.0 |
+| 1 | pipeline | 11.2 | 34 | 71 | 11.2, 11.2, 11.0 |
+| 1 | torch | 11.2 | 33 | 70 | 11.1, 11.2, 11.2 |
+| 1 | onnx | 12.5 | 26 | 52 | 12.5, 12.2, 13.2 |
+| 32 | pipeline | 87.9 | 310 | 420 | 87.9, 87.6, 96.5 |
+| 32 | torch | 91.0 | 290 | 410 | 91.0, 91.4, 53.8 |
+| 32 | onnx | 171.0 | 120 | 240 | 171.0, 169.2, 185.2 |
 
-No requests failed. Repeats are tight (within about 10%).
+No requests failed.
 
 **What it shows:**
 - `pipeline` vs `torch`: within noise at both loads. The convenience wrapper costs nothing measurable here.
-- `torch` vs `onnx`: ONNX Runtime is faster on the same direct code path, so the gain is the engine's graph optimizations, not removed Python overhead.
-
-**Caveat on absolute numbers:** every backend ran about 2x slower than in experiment 2 (for example ONNX at 32 users: 70.8 vs 189.4 req/s), and the ONNX lead shrank from about 2x to 1.4x. Conditions were the same on paper (AC, `performance`); the cause is unknown, possibly heat after hours of load. Compare backends within one run, not across runs.
+- `torch` vs `onnx`: ONNX Runtime is faster on the same direct code path, so the gain is the engine's graph optimizations, not removed Python overhead. This answers experiment 2's fairness caveat.
+- Absolute numbers are in line with experiment 2 (ONNX 171 vs 189, PyTorch 91 vs 96 req/s at 32 users).
 
 **Process notes:**
-- The first attempt was discarded: every 32-user run hit Hugging Face rate limits (HTTP 429) because the server contacted the Hub during requests, stalling them for minutes. Benchmarks now run with `HF_HUB_OFFLINE=1`.
-- A broken `torch` backend (tokenizer only defined for `onnx`) would have recorded a run full of errors; `bench.sh` now sends one test request per backend and stops if it fails.
+- The first run of this experiment was invalid: `predict` reloaded the tokenizer and model config on every request, which halved every backend's throughput and caused Hugging Face rate limits (HTTP 429). Its CSVs are kept in `results/raw/exp3_invalid_reload_bug`. Benchmarks now run with `HF_HUB_OFFLINE=1`, and `bench.sh` sends one test request per backend and stops if it fails.
+- In repeat 3, `torch` at 32 users dropped to 53.8 req/s while the other backends in that repeat were normal. A one-off; the median absorbs it.
 
 **Open questions:**
-- Why were absolute numbers about 2x lower than in experiment 2 under the same settings? Recording CPU frequency and temperature during runs would help.
-- Why did the ONNX advantage shrink from 2x to 1.4x when the machine was slower?
+- Single-request latency is higher than in experiment 2 (ONNX p50 26 vs 17 ms, p99 52 vs 19 ms). Is it the switch from a plain `def` endpoint to `async def` + `run_in_threadpool`, or machine state? Not tested yet.
+- What caused the one slow `torch` repeat?
