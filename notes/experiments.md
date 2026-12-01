@@ -2,7 +2,7 @@
 
 One entry per experiment: what changed, the setup, the numbers, what I think happened, and open questions. Raw Locust CSVs live in `results/raw/` (not committed); name each run uniquely, e.g. `onnx_u32`.
 
-**Hardware for all runs:** Intel Alder Lake-P laptop CPU (16 threads), 14 GB RAM, no discrete GPU. Locust runs on the same machine as the server.
+**Hardware for all runs:** Intel Core i5-12500H laptop CPU (4 performance + 8 efficiency cores, 16 threads), 14 GB RAM, no discrete GPU. Locust runs on the same machine as the server.
 
 ---
 
