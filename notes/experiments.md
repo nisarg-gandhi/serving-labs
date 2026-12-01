@@ -278,3 +278,45 @@ No requests failed.
 **Open questions:**
 - Is the 32-user Docker variance real (for example the port-forwarding process competing for CPU) or chance? Five or more repeats at 32 users would tell.
 - An ONNX-only dependency set and lazy `torch` import would shrink the image; not done yet.
+
+## 7. Metrics with Prometheus and Grafana
+
+**Run date:** 2026-12-01
+
+**Result:** the server now reports request count, latency, batch size and queue length on `/metrics`; Prometheus reads it every 5 s and Grafana charts it. Adding the metrics cost nothing measurable: 7 ms median at 1 user either way, and at 64 users the instrumented server was not slower. With batching on at 64 users, FP32 batches are full (32, the maximum) while INT8 batches average about 25.
+
+**Setup:** `prometheus-client` in `app.py`: a counter for requests, histograms for latency and batch size, a gauge reading the queue length. `compose.yaml` runs the API, Prometheus (`prometheus.yml`) and Grafana, whose datasource and dashboard load from `grafana/` at start. AC power, `performance` profile.
+
+### Batch sizes under load
+
+Docker, batching on, `MAX_BATCH=32`, `MAX_WAIT_MS=5`, `ORT_THREADS=8`, 64 users for 120 s, one run each.
+
+| Model | req/s | p50 (ms) | p99 (ms) | average batch | batches of 17-32 |
+|---|---|---|---|---|---|
+| FP32 | ~260 steady (234.8 overall) | 220 | 300 | 32 once warmed up | 84% |
+| INT8 | ~440 steady (449.0 overall) | 87 | 180 | ~25 | 86% |
+
+A full FP32 batch takes about 130 ms, and more than 32 requests arrive in that time, so every batch fills and requests still wait in the queue. INT8 finishes a batch several times faster, so fewer requests gather and batches leave partly full. INT8 with batching (~450 req/s) remains well below INT8 without batching (~620 req/s, Experiments 5 and 6).
+
+![Grafana dashboard: FP32 then INT8 with batching at 64 users](../docs/grafana-dashboard.png)
+
+### Metrics overhead
+
+Bare metal, INT8, no batching. The instrumented `app.py` against the previous commit's version without metrics (`bench.sh` option `APP_DIR`), alternating within each repeat; 3 repeats of 60 s, medians reported.
+
+| Users | Version | req/s | p50 (ms) | p99 (ms) | req/s per repeat |
+|---|---|---|---|---|---|
+| 1 | with metrics | 17.4 | 7 | 8 | 17.4, 17.2, 17.4 |
+| 1 | without | 17.3 | 7 | 8 | 17.4, 17.1, 17.3 |
+| 64 | with metrics | 686.1 | 34 | 65 | 408, 686, 686 |
+| 64 | without | 580.3 | 48 | 87 | 580, 300, 656 |
+
+No requests failed. Each request adds one counter increment and one histogram observation, which is microseconds against 7 ms of model work.
+
+**Predictions made before the runs (by me):** none for the batch size.
+
+**Anomaly:** some 64-user runs drop far below the others with no change in settings: one FP32 batching run fell to exactly 32 req/s for a minute, and in the overhead runs one repeat of each version (408 and 300 req/s) sat well under the rest (656-686). A monitored rerun of FP32 batching was steady. The drops hit both versions, so they come from the machine or the load generator, not the metrics; the cause is unknown.
+
+**Open questions:**
+- What causes the occasional collapsed run at 64 users? Sampling per-core CPU and frequency during a run that collapses would narrow it down.
+- With FP32 batches always full, would `MAX_BATCH=64` help, or only raise latency since the CPU is already saturated?
