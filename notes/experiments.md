@@ -106,3 +106,82 @@ No requests failed.
 **Open questions:**
 - Single-request latency is higher than in experiment 2 (ONNX p50 26 vs 17 ms, p99 52 vs 19 ms). Is it the switch from a plain `def` endpoint to `async def` + `run_in_threadpool`, or machine state? Not tested yet.
 - What caused the one slow `torch` repeat?
+
+---
+
+## 4. Dynamic batching, and `def` vs `async def` endpoints
+
+**Run date:** 2026-12-01
+
+**Result:** dynamic batching with 8 ONNX Runtime threads and batches of up to 32 raised throughput at 64 users by 25 to 28% (229 vs 183 req/s in phase C, 254 vs 198 in phase B) and cut p99 latency from about 440 to 300 ms. It only pays off under load: at 8 users it is slightly worse than no batching. The endpoint type (`def` vs `async def`) makes no measurable difference.
+
+**Setup:** ONNX backend only. Batching collects requests on an `asyncio.Queue` until `MAX_BATCH` requests arrive or `MAX_WAIT_MS` passes, then runs one padded ONNX call in a worker thread. Without batching, each request runs alone with 1 ONNX thread (as in experiments 2 and 3). The endpoint is `async def` + `run_in_threadpool` unless stated. `scripts/bench.sh` now takes named configs (`CONFIGS`), so each run sets its own `BATCHING`, `ORT_THREADS`, `MAX_BATCH`, `MAX_WAIT_MS` and `ENDPOINT`. Fresh server per run, configs alternated within each repeat, 60 s runs, medians reported. AC power, `performance` profile. CPU: Intel Core i5-12500H (4 performance cores with 2 threads each, 8 efficiency cores; 16 threads).
+
+### Phase A: threads per batch call
+
+Batching with `MAX_BATCH=16`, `MAX_WAIT_MS=5`; 3 repeats.
+
+| Users | Config | req/s | p50 (ms) | p99 (ms) | req/s per repeat |
+|---|---|---|---|---|---|
+| 32 | no batching | 213.1 | 92 | 160 | 202, 213, 213 |
+| 32 | batching, 4 threads | 166.5 | 140 | 240 | 157, 207, 167 |
+| 32 | batching, 8 threads | 229.9 | 85 | 140 | 230, 206, 230 |
+| 32 | batching, 12 threads | 190.6 | 110 | 180 | 114, 191, 259 |
+| 64 | no batching | 207.1 | 240 | 370 | 207, 206, 208 |
+| 64 | batching, 4 threads | 213.7 | 240 | 320 | 214, 166, 214 |
+| 64 | batching, 8 threads | 228.5 | 220 | 320 | 151, 229, 254 |
+| 64 | batching, 12 threads | 199.5 | 260 | 380 | 200, 100, 264 |
+
+8 threads is the best setting. Batching is far less stable than no batching: no batching stays within about 5% across repeats, while batching runs swing by up to 2.5x.
+
+### Phase B: batch size and wait time
+
+8 threads, 64 users, 5 repeats.
+
+| Config | req/s | p50 (ms) | p99 (ms) | req/s per repeat |
+|---|---|---|---|---|
+| no batching | 197.5 | 250 | 390 | 168, 188, 198, 201, 208 |
+| batch 8, wait 5 ms | 150.4 | 270 | 510 | 150, 145, 193, 122, 233 |
+| batch 16, wait 2 ms | 233.6 | 210 | 300 | 219, 234, 234, 256, 256 |
+| batch 16, wait 5 ms | 201.5 | 250 | 360 | 191, 192, 237, 202, 237 |
+| batch 16, wait 10 ms | 243.9 | 190 | 340 | 257, 145, 183, 254, 244 |
+| batch 32, wait 5 ms | 253.8 | 190 | 260 | 253, 254, 259, 258, 237 |
+
+Batch size 32 is the best config and also the most stable one in the whole experiment. Batch size 8 is worse than no batching. Wait time shows no consistent trend at 64 users (2 / 5 / 10 ms give 234 / 202 / 244 req/s): the queue is always backed up, so batches fill before the deadline.
+
+### Phase C: load sweep and endpoint type
+
+Batching = 8 threads, batch 32, wait 5 ms. 3 repeats.
+
+| Users | Config | req/s | p50 (ms) | p99 (ms) | req/s per repeat |
+|---|---|---|---|---|---|
+| 1 | no batching, `async def` | 14.7 | 18 | 21 | 14.7, 14.8, 14.5 |
+| 1 | no batching, `def` | 14.5 | 17 | 20 | 14.7, 14.5, 14.4 |
+| 1 | batching | 15.3 | 14 | 16 | 15.3, 15.5, 14.7 |
+| 8 | no batching, `async def` | 107.7 | 23 | 41 | 109, 108, 105 |
+| 8 | no batching, `def` | 106.9 | 24 | 39 | 109, 69, 107 |
+| 8 | batching | 99.5 | 28 | 57 | 112, 100, 92 |
+| 32 | no batching, `async def` | 200.0 | 100 | 180 | 197, 200, 204 |
+| 32 | no batching, `def` | 177.2 | 120 | 230 | 123, 187, 177 |
+| 32 | batching | 224.3 | 88 | 150 | 225, 224, 138 |
+| 64 | no batching, `async def` | 183.4 | 270 | 440 | 183, 181, 198 |
+| 64 | no batching, `def` | 180.0 | 280 | 450 | 185, 180, 75 |
+| 64 | batching | 229.2 | 220 | 300 | 229, 257, 127 |
+
+No requests failed in any phase.
+
+**What it shows:**
+- **Batching needs many threads per call, the opposite of experiment 1.** One batch is one large computation, so it needs intra-op threads to use the CPU; with few threads (or small batches) a single call cannot fill the cores. Per-request inference gets its parallelism from many concurrent requests instead.
+- **Bigger batches win under load.** Batch 32 amortizes the cost of starting and synchronizing 8 threads over more work. Batch 8 does not cover that cost.
+- **The gain appears only under load.** Batching is worse at 8 users and better from 32 users up; the crossover is somewhere between. At 1 user it is slightly faster (p50 14 vs 18 ms), because a lone request gets 8 threads instead of 1, which outweighs the up-to-5 ms wait.
+- **`def` vs `async def`: no difference.** The two are within noise at every load. Single-request p50 is 17 to 18 ms for both, back in line with experiment 2, so experiment 3's higher latency (26 ms) came from machine state, not the endpoint change.
+
+**Likely cause of the batching instability (hypothesis, not tested):** the i5-12500H mixes performance and efficiency cores. A batch call finishes only when its slowest thread does, so one thread placed on an efficiency core, or preempted by Locust, stalls the whole batch. Per-request inference has no such dependency between threads. Larger batches seem to soften this. Pinning the ONNX threads to performance cores (`taskset`) would test it.
+
+**Process notes:**
+- No batching at 32 users ran at 171 req/s in experiment 3 and 200 to 213 req/s today with the same code. Absolute numbers drift between days; compare only within one session.
+- Single slow repeats still occur in every config (for example `def` at 64 users: 185, 180, 75 req/s). The median absorbs them, but they are why each phase uses 3 to 5 repeats.
+
+**Open questions:**
+- The 64-user collapse of experiment 2 (87 req/s) did not reproduce as a steady state; it now shows up only as occasional single slow repeats, in every config. The endpoint type is ruled out. Remaining suspects: Locust competing for CPU on the same machine, and core scheduling on the hybrid CPU.
+- Actual batch sizes were not measured; batch-size and queue-depth metrics would confirm the explanations above.

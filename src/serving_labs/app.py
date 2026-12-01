@@ -17,9 +17,14 @@ BATCHING = os.environ.get("BATCHING", "off") == "on"
 MAX_BATCH = int(os.environ.get("MAX_BATCH", "16"))
 MAX_WAIT_MS = float(os.environ.get("MAX_WAIT_MS", "5"))
 ORT_THREADS = int(os.environ.get("ORT_THREADS", "1"))
+ENDPOINT = os.environ.get("ENDPOINT", "async")
 
 if BATCHING and BACKEND != "onnx":
     raise RuntimeError("BATCHING=on is only implemented for BACKEND=onnx")
+if ENDPOINT not in ("async", "def"):
+    raise RuntimeError("ENDPOINT must be 'async' or 'def'")
+if BATCHING and ENDPOINT == "def":
+    raise RuntimeError("BATCHING=on requires ENDPOINT=async")
 tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
 id2label = AutoConfig.from_pretrained(MODEL_ID).id2label
 
@@ -109,10 +114,14 @@ def health() -> dict[str, str]:
 class PredictRequest(BaseModel):
     text: str
 
-@app.post("/predict")
-async def predict(req: PredictRequest) -> dict:
+async def predict_async(req: PredictRequest) -> dict:
     if BATCHING:
         future = asyncio.get_running_loop().create_future()
         await queue.put((req.text, future))
         return await future
     return await run_in_threadpool(predict_one, req.text)
+
+def predict_sync(req: PredictRequest) -> dict:
+    return predict_one(req.text)
+
+app.post("/predict")(predict_async if ENDPOINT == "async" else predict_sync)
