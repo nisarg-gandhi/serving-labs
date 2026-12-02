@@ -320,3 +320,105 @@ No requests failed. Each request adds one counter increment and one histogram ob
 **Open questions:**
 - What causes the occasional collapsed run at 64 users? Sampling per-core CPU and frequency during a run that collapses would narrow it down.
 - With FP32 batches always full, would `MAX_BATCH=64` help, or only raise latency since the CPU is already saturated?
+
+## 8. LLM on CPU with llama.cpp: threads for prompt vs generation
+
+**Run date:** 2026-12-01
+
+**Result:** generation stops getting faster at 4 threads (about 30 tokens/s), while prompt processing keeps scaling up to 16 threads (47 -> 196 tokens/s). At 16 threads the prompt is read about 7x faster than tokens are generated.
+
+**Setup:** llama.cpp built from source for CPU (commit `cda9b4113`). Model `Qwen/Qwen2.5-1.5B-Instruct-GGUF`, file `qwen2.5-1.5b-instruct-q4_k_m.gguf` (Q4_K_M, 1.04 GiB, 1.78 B parameters). `llama-bench -p 512 -n 128 -t 1,2,4,8,12,16 -r 5`: one request at a time, a 512-token prompt (pp512) and 128 generated tokens (tg128), 5 repeats each, mean ± standard deviation. AC power, `performance` profile. Raw output in `results/raw/exp8/`.
+
+| Threads | Prompt pp512 (tokens/s) | Generation tg128 (tokens/s) |
+|---|---|---|
+| 1 | 47.4 ± 2.7 | 16.3 ± 0.0 |
+| 2 | 50.0 ± 9.0 | 20.5 ± 0.9 |
+| 4 | 113.5 ± 3.3 | 30.0 ± 0.3 |
+| 8 | 147.4 ± 2.8 | 28.7 ± 0.5 |
+| 12 | 168.9 ± 1.6 | 30.5 ± 0.2 |
+| 16 | 196.1 ± 0.8 | 28.5 ± 0.8 |
+
+Each generated token needs the whole model (about 1 GB of weights) read from RAM, with little maths per byte. 30 tokens/s x ~1 GB is about 30 GB/s, close to what laptop memory can deliver, so once 4 threads keep up with RAM, more threads only wait. The prompt reads the weights once and uses them for all 512 tokens, so the work is mostly maths and more cores help.
+
+**Predictions made before the runs (by me):** none.
+
+**Anomaly:** at 2 threads the prompt speed (50.0 ± 9.0) is barely above 1 thread and has a large spread. Possibly a thread landing on an E-core; not checked. Later runs (Experiment 9) did not repeat the prompt scaling: Q4 at 16 threads gave 150 and 98 tokens/s, so only the generation plateau holds up.
+
+**Open questions:**
+- What is this laptop's actual RAM speed and measured bandwidth? It would confirm the ~30 GB/s limit.
+- Why is 2 threads so noisy for the prompt?
+
+## 9. Q8_0 vs Q4_K_M, and unstable runs at higher thread counts
+
+**Run date:** 2026-12-02
+
+**Result:** at 4 threads Q4_K_M generates about 31-32 tokens/s and Q8_0 about 21; Q4 also reads the prompt faster (about 140-157 vs 89-96 tokens/s). Q8 repeated closely in every run. Q4 at 8 and 16 threads sometimes slowed down badly (once 10.8 tokens/s for generation), and pinning llama.cpp to the P-cores did not stop it. Quality was not measured.
+
+**Setup:** llama.cpp `cda9b4113`, `qwen2.5-1.5b-instruct-q4_k_m.gguf` (1.04 GiB) and `qwen2.5-1.5b-instruct-q8_0.gguf` (1.76 GiB), same 1.78 B parameters. `llama-bench -p 512 -n 128 -t 4,8,16 -r 5` with both models in one run, then a rerun. Then a pinning test on Q4 only: `-t 4,8`, unpinned vs `taskset -c 0-7` (P-cores) vs `taskset -c 8-15` (E-cores), alternating, 3 rounds. AC power, `performance` profile. Raw output in `results/raw/exp9/`.
+
+### Q4 vs Q8 (tokens/s, run 1 / run 2)
+
+| Threads | Q4 prompt | Q8 prompt | Q4 generation | Q8 generation |
+|---|---|---|---|---|
+| 4 | 154 / 157 | 96 / 89 | 32.2 / 32.2 | 21.0 / 20.8 |
+| 8 | 170 / 168 | 93 / 95 | 27.4 ± 2.3 / 10.8 ± 3.7 | 21.7 / 21.9 |
+| 16 | 150 / 98 ± 7 | 123 / 124 | 25.9 / 23.0 | 21.3 / 21.2 |
+
+Q8 is 1.7x bigger and generates about 1.5x slower at 4 threads. Run 1 had ChatGPT and VS Code open for 1-2 minutes; run 2 had everything closed and was worse, so those apps were not the main cause.
+
+### Pinning test (Q4 generation, tokens/s, rounds 1 / 2 / 3)
+
+| Condition | 4 threads | 8 threads |
+|---|---|---|
+| Unpinned | 32.3 / 30.5 / 31.2 | 30.5 / 29.2 / 30.1 |
+| P-cores only | 17.1 ± 4.1 / 31.4 / 31.1 | 27.9 / 31.2 / 30.1 |
+| E-cores only | 23.7 / 18.5 / 21.5 | 26.7 / 26.0 / 26.8 |
+
+Unpinned was stable in all 3 rounds this time. P-cores-only had one bad round (prompt 86 ± 63 at 4 threads), so threads landing on E-cores do not explain the slowdowns. 8 E-cores alone reach about 26 tokens/s.
+
+**Predictions made before the runs (by me):** none.
+
+**Anomaly:** slowdowns come in episodes of a minute or so and hit unpinned, P-core and E-core runs alike, which looks like the collapsed 64-user runs in Experiment 7. Exp 8's thread-scaling numbers for the prompt (best at 16 threads) did not repeat: Q4 at 16 threads read the prompt at 196, 150 and 98 tokens/s on different runs, so the 4-thread numbers are the ones to trust.
+
+**Open questions:**
+- What happens during a slow episode? Sampling CPU frequency and temperature every second during a run would show whether it is throttling or a background process.
+- How much worse is Q4 than Q8 in quality? Perplexity (`llama-perplexity`) would measure it.
+
+## 10. llama-server under load: many users at once
+
+**Run date:** 2026-12-02
+
+**Result:** sharing the server raises total generation, but slowly: about 27 tokens/s for 1 user, 39 for 4 users and 59 for 8 users (4 threads). Each user's own speed drops from 27 to 7 tokens/s, and time to first token grows from 190 to 700 ms. Giving the server 8 threads instead of 4 raised 8-user throughput by only about 15-25% (68-73 vs 54-64 tokens/s).
+
+**Setup:** `llama-server` (llama.cpp `cda9b4113`) with `qwen2.5-1.5b-instruct-q4_k_m.gguf`, `-t 4 -np 8 -c 8192` (8 slots, continuous batching on by default). `loadtest/llm_locustfile.py`: each user sends `POST /completion` with a random prompt, `n_predict` 128, `ignore_eos` (every request generates exactly 128 tokens), `stream` on and `cache_prompt` off, then sends the next one straight away. The file times the first streamed token (TTFT) and the last one itself and reports them as `ttft` and `total`, because Locust's own timer stops when the headers arrive. 1, 2, 4 and 8 users, 60 s each, fresh server per run, 3 repeats with the order reversed in the second. AC power, `performance` profile. Raw output in `results/raw/exp10/`.
+
+Requests take 5-17 s, so several are still running when a 60 s run stops and Locust does not count them. Throughput is therefore users x 128 tokens / median time per request, not Locust's req/s. The server's own per-request speed in its log matched the per-user speed Locust measured (about 10 tokens/s at 4 users, 8 at 8 users), so Locust was not the bottleneck.
+
+| Users | Total (tokens/s) | Per user (tokens/s) | TTFT median (ms) | Time per request (s) |
+|---|---|---|---|---|
+| 1 | 26.7 | 26.7 | 190 | 4.8 |
+| 2 | 38.2 | 19.1 | 260 | 6.7 |
+| 4 | 39.4 | 9.9 | 490 | 13.0 |
+| 8 | 59.2 | 7.4 | 700 | 17.3 |
+
+Medians of the 3 repeats.
+
+### 8 users: 8 threads vs 4 threads
+
+Same setup, 8 users, the two thread counts alternating, 3 repeats. Raw output in `results/raw/exp10/threads/`.
+
+| Threads | Total per repeat (tokens/s) | TTFT (ms, good runs) |
+|---|---|---|
+| 8 | 73, 37 (slow episode), 68 | 650-680 |
+| 4 | stalled (0 requests finished), 54, 54 | 900-940 |
+
+With one user, generation is limited by reading the ~1 GB of weights from RAM for every token (Experiment 8). Batching lets one read of the weights serve every user in the batch, so the total rises, but each step now does several users' worth of maths. With 4 threads that maths becomes part of the limit, which is why 8 threads helped. It helped far less than 2x, so something else also limits batched generation; not identified.
+
+**Predictions made before the runs (by me):** for 4 users, total generation "in between" 30 (no gain) and 120 (4x). It was 39: in between, close to no gain. TTFT and per-user speed at 8 users: idk.
+
+**Anomaly:** slow episodes again. 1 user, repeat 2 took 6.9 s per request instead of 4.8; 8 users, repeat 3 took 37 s instead of 16-17. In the thread check, one 4-thread run accepted all 8 requests and then finished none in 54 s until it was stopped. The kernel log shows a steady stream of correctable PCIe errors from the Wi-Fi card (`rtw88_8821ce`, 10-40 per minute all morning), but none during that stall and no rise during the other slow runs, so they do not appear to be the cause.
+
+**Open questions:**
+- Why are 2 and 4 users almost the same (38 vs 39 tokens/s) when 8 users jumps to 59?
+- What else limits batched generation once the threads are doubled?
+- What happens during a slow episode, and is it the same thing as in Experiments 7 and 9?
