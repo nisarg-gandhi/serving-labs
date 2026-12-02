@@ -422,3 +422,39 @@ With one user, generation is limited by reading the ~1 GB of weights from RAM fo
 - Why are 2 and 4 users almost the same (38 vs 39 tokens/s) when 8 users jumps to 59?
 - What else limits batched generation once the threads are doubled?
 - What happens during a slow episode, and is it the same thing as in Experiments 7 and 9?
+
+---
+
+## 11. Slow episodes: what the CPU does during one
+
+**Run date:** 2026-12-02
+
+**Result:** the slow episodes are the CPU being slowed down, not another program. In 200 back-to-back generation runs there were 3 episodes. In the worst one, the CPU went from about 3,400 MHz and 33 W to 400 MHz (its minimum) and 4 W within one second, and generation fell from 31 to 6 tokens/s. It then climbed back evenly over about 20 runs (1.5 minutes). Likely cause: `thermald` lowering the CPU power limit after long stretches near 92 °C. Not confirmed.
+
+**Setup:** `results/raw/exp11/run.sh`: `llama-bench` with `qwen2.5-1.5b-instruct-q4_k_m.gguf`, 4 threads, generation only (`-p 0 -n 128 -r 1`), 200 times in a row (17 minutes), logging tokens/s and start/end time per run. In the background, every second: `turbostat` (busy %, MHz, package temperature, package and core watts) and `top`. CPU throttle counters (`/sys/devices/system/cpu/cpu*/thermal_throttle/`) saved before and after. AC power, `performance` profile, Claude and other apps closed. Raw output in `results/raw/exp11/run1/`.
+
+152 of 200 runs reached 29 tokens/s or more. The three drops:
+
+| Run | Tokens/s (before -> at drop) | MHz | Package temp (°C) | Power (W) |
+|---|---|---|---|---|
+| 12 | 31.1 -> 6.0 | 3,320 -> 400 | 87 -> 61 | 30 -> 5 |
+| 82 | 29.5 -> 24.9 | 3,100 -> 1,910 | 88 -> 75 | 28 -> 14 |
+| 154 | 30.9 -> 23.3 | 3,280 -> 1,850 | 92 -> 75 | 30 -> 14 |
+
+Values are averages over each run (about 4.5 s).
+
+**What it shows:**
+- Before each drop the package sat at 90-92 °C for minutes (peak 95). The temperature fell after the power was cut, not before: at the first drop the CPU stayed at 400 MHz while cooling to 55 °C, with plenty of thermal headroom.
+- After each drop, power came back by about 0.7 W per run, evenly, for roughly 20 runs. An even step-by-step climb looks like a rule in software, not like the chip cooling down.
+- `top` showed only `llama-bench` and `top` itself using CPU during the drop, so no background program caused it.
+- The core throttle counter on CPU 0 went from 70,989 to 115,729 during the 17 minutes, so the chip was hitting its heat limit throughout, not only during the episodes.
+
+**Likely cause (hypothesis, not tested):** `thermald` runs in `--adaptive` mode, which applies the laptop maker's thermal rules by changing the CPU's power limit (RAPL, normally 45 W long-term). It may cut that limit sharply after a long stretch near 92 °C and then raise it slowly. A second run logging the power limit every second (already added to `run.sh`, output to `run2/`) would show whether the limit drops at the same moment as tokens/s. Stopping `thermald` for one run would be the stronger test.
+
+**Predictions made before the runs (by me):** none (idk).
+
+**Process notes:** the first attempt printed 0 tokens/s because the script read the last CSV column (`stddev_ts`, always 0 with one repeat) instead of `avg_ts`; fixed before this run. I stopped here because the investigation felt like a chore.
+
+**Open questions:**
+- Does the power limit drop at the same moment as tokens/s? (`run2`)
+- Are the collapsed runs in Experiments 7, 9 and 10 the same thing? The pattern (a minute or so, then recovery) matches, but those runs did not log frequency or power.
